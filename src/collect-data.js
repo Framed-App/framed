@@ -172,62 +172,21 @@ function run() {
 		cmdOutput.system.disk.write = (cmdOutput.system.disk.write - prevCounters.system.disk.write) / (missedRunsSinceLastSuccess + 1);
 		prevCounters.system.disk.write += cmdOutput.system.disk.write;
 
-		// Keeping the process code here for future reference
+		// Aggregate per-process values into per-program values by summing
+		// all processes that share the same executable name.
+		for (const [key, proc] of Object.entries(cmdOutput._processes || {})) {
+			const match = /^(.+)-(\d+)$/.exec(key);
+			if (!match) continue;
+			const processName = match[1];
 
-		/*if (!Object.prototype.hasOwnProperty.call(prevCounters.processes, line.name)) {
-			prevCounters.processes[line.name] = {
-				ioRead: 0,
-				ioWrite: 0
-			};
-		}
-
-		if (!Object.prototype.hasOwnProperty.call(jsonOutput._processes, line.name)) {
-			jsonOutput._processes[line.name] = {
-				mem: 0,
-				ioRead: 0,
-				ioWrite: 0
-			};
-		}
-
-		switch (line.key) {
-			case 'mem':
-				jsonOutput._processes[line.name].mem = line.value;
-				break;
-			case 'ioRead':
-				// If previous run(s) missed, divide by missed runs + 1 to get average
-				jsonOutput._processes[line.name].ioRead = (line.value - prevCounters.processes[line.name].ioRead) / (missedRunsSinceLastSuccess + 1);
-				prevCounters.processes[line.name].ioRead = line.value;
-				break;
-			case 'ioWrite':
-				// If previous run(s) missed, divide by missed runs + 1 to get average
-				jsonOutput._processes[line.name].ioWrite = (line.value - prevCounters.processes[line.name].ioWrite) / (missedRunsSinceLastSuccess + 1);
-				prevCounters.processes[line.name].ioWrite = line.value;
-				break;
-		}
-
-		for (var process in jsonOutput._processes) {
-			var regex = /^(.+)-[0-9]+$/g;
-			if (!process.match(regex)) continue;
-			var processName = regex.exec(process)[1];
-			if (!Object.prototype.hasOwnProperty.call(jsonOutput.programs, processName)) {
-				jsonOutput.programs[processName] = {
-					mem: 0,
-					ioRead: 0,
-					ioWrite: 0
+			if (!Object.prototype.hasOwnProperty.call(cmdOutput.programs, processName)) {
+				cmdOutput.programs[processName] = {
+					mem: 0
 				};
 			}
 
-			jsonOutput.programs[processName].mem += jsonOutput._processes[process].mem;
-			jsonOutput.programs[processName].ioRead += jsonOutput._processes[process].ioRead;
-			jsonOutput.programs[processName].ioWrite += jsonOutput._processes[process].ioWrite;
+			cmdOutput.programs[processName].mem += proc.mem;
 		}
-
-		// Clean up old processes that have been closed
-		for (var oldProcesses in prevCounters.processes) {
-			if (!Object.prototype.hasOwnProperty.call(jsonOutput._processes, oldProcesses)) {
-				delete prevCounters.processes[oldProcesses];
-			}
-		}*/
 
 		delete cmdOutput._processes;
 

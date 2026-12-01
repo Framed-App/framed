@@ -129,6 +129,43 @@ typedef NTSTATUS(NTAPI *PNTAPI)(
 
 PNTAPI NtQueryVirtualMemory = (PNTAPI)GetProcAddress(GetModuleHandle("ntdll.dll"), "NtQueryVirtualMemory");
 
+// Task Manager's "Memory" column is the private working set, which is
+// available from NtQueryInformationProcess(ProcessVmCounters) as
+// VM_COUNTERS_EX2.PrivateWorkingSetSize. This avoids enumerating every
+// resident page of every process on each sample.
+#define ProcessVmCounters 3
+
+typedef struct _VM_COUNTERS_EX {
+    SIZE_T PeakVirtualSize;
+    SIZE_T VirtualSize;
+    ULONG PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;
+} VM_COUNTERS_EX, *PVM_COUNTERS_EX;
+
+typedef struct _VM_COUNTERS_EX2 {
+    VM_COUNTERS_EX CountersEx;
+    SIZE_T PrivateWorkingSetSize;
+    ULONGLONG SharedCommitUsage;
+} VM_COUNTERS_EX2, *PVM_COUNTERS_EX2;
+
+typedef NTSTATUS(NTAPI *PNtQueryInfoProcess)(
+    HANDLE ProcessHandle,
+    ULONG ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength
+);
+
+PNtQueryInfoProcess pNtQueryInformationProcess = (PNtQueryInfoProcess)GetProcAddress(GetModuleHandle("ntdll.dll"), "NtQueryInformationProcess");
+
 // https://stackoverflow.com/a/42126277
 // Return 1 if PID exists, 0 if not, -1 on error.
 int
@@ -238,47 +275,132 @@ psutil_pid_is_running(DWORD pid) {
     return pid_in_pids(pid);
 }
 
-static int psutil_GetProcWsetInformation(
-        HANDLE hProcess,
-        PMEMORY_WORKING_SET_INFORMATION *wSetInfo) {
+int psutil_getpagesize();
+
+// Fallback for Windows builds that don't return VM_COUNTERS_EX2. This is the
+// old per-page scan, but it now uses the size reported by the kernel instead
+// of repeatedly re-walking the process from a fixed 32KB buffer.
+static bool getPrivateWorkingSetViaPages(HANDLE hProcess, SIZE_T *outBytes) {
     NTSTATUS status;
-    PVOID buffer;
-    SIZE_T bufferSize;
+    PVOID buffer = NULL;
+    SIZE_T bufferSize = 0x8000;
+    SIZE_T resultLength = 0;
 
-    bufferSize = 0x8000;
-    buffer = MALLOC_ZERO(bufferSize);
-    if (!buffer) {
-        //PyErr_NoMemory();
-        return 1;
-    }
+    while (true) {
+        buffer = MALLOC_ZERO(bufferSize);
+        if (!buffer) {
+            return false;
+        }
 
-    while ((status = NtQueryVirtualMemory(
+        status = NtQueryVirtualMemory(
             hProcess,
             NULL,
             MemoryWorkingSetInformation,
             buffer,
             bufferSize,
-            NULL)) == STATUS_INFO_LENGTH_MISMATCH)
-    {
-        FREE(buffer);
-        bufferSize *= 2;
-        // Fail if we're resizing the buffer to something very large.
-        if (bufferSize > 256 * 1024 * 1024) {
-            return 1;
+            &resultLength);
+
+        if (status == STATUS_INFO_LENGTH_MISMATCH) {
+            FREE(buffer);
+            buffer = NULL;
+
+            // Prefer the exact size reported by the kernel; only double if
+            // it didn't tell us (or told us something smaller than before).
+            SIZE_T nextSize = resultLength > bufferSize ? resultLength : bufferSize * 2;
+
+            // Fail if we're resizing the buffer to something very large.
+            if (nextSize > 256 * 1024 * 1024) {
+                return false;
+            }
+
+            bufferSize = nextSize;
+            continue;
         }
-        buffer = MALLOC_ZERO(bufferSize);
-        if (!buffer) {
-            return 1;
-        }
+
+        break;
     }
 
     if (!NT_SUCCESS(status)) {
-        HeapFree(GetProcessHeap(), 0, buffer);
-        return 1;
+        FREE(buffer);
+        return false;
     }
 
-    *wSetInfo = (PMEMORY_WORKING_SET_INFORMATION)buffer;
-    return 0;
+    PMEMORY_WORKING_SET_INFORMATION wsInfo =
+        (PMEMORY_WORKING_SET_INFORMATION)buffer;
+    SIZE_T privatePages = 0;
+
+    for (ULONG_PTR i = 0; i < wsInfo->NumberOfEntries; i++) {
+        // Count shared pages that only one process is using as private (USS).
+        if (!wsInfo->WorkingSetInfo[i].Shared ||
+                wsInfo->WorkingSetInfo[i].ShareCount <= 1) {
+            privatePages++;
+        }
+    }
+
+    *outBytes = privatePages * psutil_getpagesize();
+    FREE(buffer);
+    return true;
+}
+
+static bool getPrivateWorkingSetViaVmCounters(HANDLE hProcess, SIZE_T *outBytes) {
+    VM_COUNTERS_EX2 vmCounters;
+    ULONG resultLength = 0;
+
+    memset(&vmCounters, 0, sizeof(vmCounters));
+
+    NTSTATUS status = pNtQueryInformationProcess(
+        hProcess,
+        ProcessVmCounters,
+        &vmCounters,
+        sizeof(vmCounters),
+        &resultLength);
+
+    if (NT_SUCCESS(status) && resultLength >= sizeof(VM_COUNTERS_EX2)) {
+        *outBytes = vmCounters.PrivateWorkingSetSize;
+        return true;
+    }
+
+    return false;
+}
+
+static bool getPrivateWorkingSet(HANDLE hProcess, SIZE_T *outBytes) {
+    // -1 = unknown, 0 = unsupported (use page scan), 1 = supported
+    static int ex2Supported = -1;
+
+    if (ex2Supported == 1) {
+        return getPrivateWorkingSetViaVmCounters(hProcess, outBytes);
+    }
+
+    if (ex2Supported == 0) {
+        return getPrivateWorkingSetViaPages(hProcess, outBytes);
+    }
+
+    VM_COUNTERS_EX2 vmCounters;
+    ULONG resultLength = 0;
+
+    memset(&vmCounters, 0, sizeof(vmCounters));
+
+    NTSTATUS status = pNtQueryInformationProcess(
+        hProcess,
+        ProcessVmCounters,
+        &vmCounters,
+        sizeof(vmCounters),
+        &resultLength);
+
+    if (NT_SUCCESS(status)) {
+        if (resultLength >= sizeof(VM_COUNTERS_EX2)) {
+            ex2Supported = 1;
+            *outBytes = vmCounters.PrivateWorkingSetSize;
+            return true;
+        }
+
+        // The OS doesn't return the private working set size.
+        ex2Supported = 0;
+        return getPrivateWorkingSetViaPages(hProcess, outBytes);
+    }
+
+    // The VM counters query failed (e.g. access denied); try the fallback.
+    return getPrivateWorkingSetViaPages(hProcess, outBytes);
 }
 
 /*
@@ -320,52 +442,33 @@ tstring getProcessName(int pid) {
 	return szProcessName;
 }
 
-void proc_memory_uss(DWORD pid, LPSTR pName, std::string& out) {
-	HANDLE hProcess;
-    PSUTIL_PROCESS_WS_COUNTERS wsCounters;
-    PMEMORY_WORKING_SET_INFORMATION wsInfo;
-    ULONG_PTR i;
-
-    hProcess = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (hProcess == NULL)
-        return;
-
-    if (psutil_GetProcWsetInformation(hProcess, &wsInfo) != 0) {
-        CloseHandle(hProcess);
-        return;
+void collectProcessMemory(json& j) {
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return;
 	}
 
-    memset(&wsCounters, 0, sizeof(PSUTIL_PROCESS_WS_COUNTERS));
+	PROCESSENTRY32A entry;
+	entry.dwSize = sizeof(entry);
 
-    for (i = 0; i < wsInfo->NumberOfEntries; i++) {
-        // This is what ProcessHacker does.
-        /*
-        wsCounters.NumberOfPages++;
-        if (wsInfo->WorkingSetInfo[i].ShareCount > 1)
-            wsCounters.NumberOfSharedPages++;
-        if (wsInfo->WorkingSetInfo[i].ShareCount == 0)
-            wsCounters.NumberOfPrivatePages++;
-        if (wsInfo->WorkingSetInfo[i].Shared)
-            wsCounters.NumberOfShareablePages++;
-        */
+	if (Process32FirstA(snapshot, &entry)) {
+		do {
+			HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+			if (hProcess == NULL) {
+				continue;
+			}
 
-        // This is what we do: count shared pages that only one process
-        // is using as private (USS).
-		if (!wsInfo->WorkingSetInfo[i].Shared ||
-                wsInfo->WorkingSetInfo[i].ShareCount <= 1) {
-            wsCounters.NumberOfPrivatePages++;
-        }
-    }
+			SIZE_T privateWorkingSet = 0;
+			if (getPrivateWorkingSet(hProcess, &privateWorkingSet)) {
+				j["_processes"][std::string(entry.szExeFile) + "-" +
+					std::to_string(entry.th32ProcessID)]["mem"] = privateWorkingSet;
+			}
 
-	// While this won't give the exact value that task manager shows, it should be close enough to be a useful metric
-	out = out + pName + "-" + std::to_string(pid) + ": mem: " + std::to_string(wsCounters.NumberOfPrivatePages * psutil_getpagesize()) + "\n";
+			CloseHandle(hProcess);
+		} while (Process32NextA(snapshot, &entry));
+	}
 
-	/*tcout << getProcessName(pid) << "-";
-	tcout << std::to_string(pid) << ": mem: ";
-	tcout << std::to_string(wsCounters.NumberOfPrivatePages * psutil_getpagesize()) << "\n";*/
-
-	HeapFree(GetProcessHeap(), 0, wsInfo);
-    CloseHandle(hProcess);
+	CloseHandle(snapshot);
 }
 
 void proc_io(DWORD pid, std::string& out) {
@@ -777,8 +880,6 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 		{"apiCompleteTime", 0}
 	};
 
-	std::string outputString = "";
-
 	bool cpuInit = sys_cpu_init();
 
 	sys_mem(j);
@@ -804,27 +905,7 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 		j["system"]["cpu"]["percentage"] = 0;
 	}
 
-	// Until I can find a solution to the high CPU usage, comment this out
-	/*WTS_PROCESS_INFO* processes = NULL;
-	DWORD count = 0;
-
-	if (WTSEnumerateProcesses(WTS_CURRENT_SERVER_HANDLE, NULL, 1, &processes, &count)) {
-		for (DWORD i = 0; i < count; i++) {
-			proc_memory_uss(processes[i].ProcessId, processes[i].pProcessName, outputString);
-			//proc_io(processes[i].ProcessId, outputString);
-			//storeInitialCPUTimes(processes[i].ProcessId);
-
-			//tcout << processes[i].pProcessName << "-" << processes[i].ProcessId << "\n";
-		}
-
-		//Sleep(100);
-		//getAwaitedCPUTimes();
-	}
-
-	if (processes) {
-		WTSFreeMemory(processes);
-		processes = NULL;
-	}*/
+	collectProcessMemory(j);
 
 	v8::Local<v8::Value> output = v8::JSON::Parse(isolate->GetCurrentContext(),
 		v8::String::NewFromUtf8(isolate, j.dump().c_str()).ToLocalChecked())
