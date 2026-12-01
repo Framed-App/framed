@@ -36,7 +36,6 @@
 #include <node.h>
 #include <windows.h>
 #include <stdio.h>
-#include <psapi.h>
 #include <string>
 #include <wtsapi32.h>
 #include <cstdlib>
@@ -52,11 +51,8 @@
 #include <cmath>
 #include <string>
 #include "lib/nlohmann/json.hpp"
-//#include <d3dkmthk.h>
-//#include <cfgmgr32.h>
 
 #pragma comment(lib, "iphlpapi.lib")
-//#pragma comment(lib, "netio.lib")
 
 using json = nlohmann::json;
 
@@ -78,14 +74,6 @@ typedef struct _MEMORY_WORKING_SET_INFORMATION {
     ULONG_PTR NumberOfEntries;
     MEMORY_WORKING_SET_BLOCK WorkingSetInfo[1];
 } MEMORY_WORKING_SET_INFORMATION, *PMEMORY_WORKING_SET_INFORMATION;
-
-// memory_uss()
-typedef struct _PSUTIL_PROCESS_WS_COUNTERS {
-    SIZE_T NumberOfPages;
-    SIZE_T NumberOfPrivatePages;
-    SIZE_T NumberOfSharedPages;
-    SIZE_T NumberOfShareablePages;
-} PSUTIL_PROCESS_WS_COUNTERS, *PPSUTIL_PROCESS_WS_COUNTERS;
 
 #define MALLOC(x) HeapAlloc(GetProcessHeap(), 0, (x))
 #define MALLOC_ZERO(x) HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (x))
@@ -415,32 +403,7 @@ psutil_getpagesize() {
     return PSUTIL_SYSTEM_INFO.dwPageSize;
 }
 
-typedef std::basic_string<TCHAR> tstring;
-
-tstring getProcessName(int pid) {
-	HANDLE hProcess;
-	TCHAR szProcessName[MAX_PATH] = TEXT("<unknown>");
-
-	hProcess = OpenProcess(  PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid );
-
-	if (NULL != hProcess )
-    {
-        HMODULE hMod;
-        DWORD cbNeeded;
-
-        if ( EnumProcessModules( hProcess, &hMod, sizeof(hMod), 
-             &cbNeeded) )
-        {
-            GetModuleBaseName( hProcess, hMod, szProcessName, 
-                               sizeof(szProcessName)/sizeof(TCHAR) );
-        }
-    }
-
-    // Release the handle to the process.
-    CloseHandle( hProcess );
-
-	return szProcessName;
-}
+double filetime_to_double(struct _FILETIME &ft);
 
 void collectProcessData(json& j) {
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -465,7 +428,14 @@ void collectProcessData(json& j) {
 			memset(&ioCounters, 0, sizeof(ioCounters));
 			bool hasIo = GetProcessIoCounters(hProcess, &ioCounters) != 0;
 
-			if (hasMem || hasIo) {
+			FILETIME createTime;
+			FILETIME exitTime;
+			FILETIME kernelTime;
+			FILETIME userTime;
+			bool hasCpu = GetProcessTimes(hProcess, &createTime, &exitTime,
+				&kernelTime, &userTime) != 0;
+
+			if (hasMem || hasIo || hasCpu) {
 				json& proc = j["_processes"][std::string(entry.szExeFile) + "-" +
 					std::to_string(entry.th32ProcessID)];
 
@@ -476,6 +446,10 @@ void collectProcessData(json& j) {
 				if (hasIo) {
 					proc["ioRead"] = ioCounters.ReadTransferCount;
 					proc["ioWrite"] = ioCounters.WriteTransferCount;
+				}
+
+				if (hasCpu) {
+					proc["cpuTime"] = filetime_to_double(kernelTime) + filetime_to_double(userTime);
 				}
 			}
 
@@ -637,20 +611,6 @@ uint64_t getEpochTime() {
 	).count();
 }
 
-std::chrono::milliseconds getDifferenceBetweenTimes(std::chrono::milliseconds t1, std::chrono::milliseconds t2) {
-	return std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
-}
-
-struct processCPUTime {
-	DWORD pid;
-	tstring processName;
-	double userTime;
-	double systemTime;
-	uint64_t initTime;
-};
-
-std::vector<processCPUTime> processCPUTimes;
-
 // https://stackoverflow.com/a/8477355
 double filetime_to_double(struct _FILETIME &ft) {
 	ULARGE_INTEGER t;
@@ -662,121 +622,6 @@ double filetime_to_double(struct _FILETIME &ft) {
 	// 1e6 is the conversion from nanosecond to millisecond
 	return t.QuadPart / 1e6 * 100;
 }
-
-int getCPUTime(DWORD pid, processCPUTime* p) {
-	HANDLE hProcess;
-	FILETIME createTime;
-	FILETIME exitTime;
-	FILETIME kernelTime;
-	FILETIME userTime;
-
-	hProcess = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, pid );
-    if (hProcess == NULL)
-        return 0;
-
-	if (GetProcessTimes(hProcess, &createTime, &exitTime, &kernelTime, &userTime)) {
-		//processCPUTime p;
-		p->pid = pid;
-		p->processName = getProcessName(pid);
-		p->userTime = filetime_to_double(userTime);
-		p->systemTime = filetime_to_double(kernelTime);
-		p->initTime = getEpochTime();
-
-		CloseHandle(hProcess);
-		//return p;
-		return 1;
-	}
-
-	CloseHandle(hProcess);
-	return 0;
-}
-
-void storeInitialCPUTimes(DWORD pid) {
-	processCPUTime p;
-	
-	if (getCPUTime(pid, &p)) {
-		processCPUTimes.push_back(p);
-	}
-}
-
-void getAwaitedCPUTimes() {
-	for (int i = 0; i < processCPUTimes.size(); i++) {
-		processCPUTime p = processCPUTimes[i];
-		if (psutil_pid_is_running(p.pid) == 0) {
-			continue;
-		}
-
-		processCPUTime pNow;
-		
-		if (!getCPUTime(p.pid, &pNow)) {
-			continue;
-		}
-
-		double userTime = pNow.userTime - p.userTime;
-		double systemTime = pNow.systemTime - p.systemTime;
-
-		double cpuT = static_cast<double>(userTime + systemTime) / (pNow.initTime - p.initTime);
-		double cpu = cpuT * 100.0;
-
-		/*tcout << p.processName << "-" << p.pid << ": user: " << p.userTime << "\n";
-		tcout << p.processName << "-" << p.pid << ": system: " << p.systemTime << "\n";
-		tcout << p.processName << "-" << p.pid << ": time: " << p.initTime << "\n";
-		tcout << p.processName << "-" << p.pid << ": cpu: " << cpu << "\n";
-		tcout << p.processName << "-" << p.pid << ": cpuP: " << std::ceil(cpu * 100.0) / 100.0 << "\n";
-
-		tcout << pNow.processName << "-" << pNow.pid << ": usern: " << pNow.userTime << "\n";
-		tcout << pNow.processName << "-" << pNow.pid << ": systemn: " << pNow.systemTime << "\n";
-		tcout << pNow.processName << "-" << pNow.pid << ": timen: " << pNow.initTime << "\n";
-		tcout << pNow.processName << "-" << pNow.pid << ": timed: " << (pNow.initTime - p.initTime) << "\n";*/
-
-		// TODO: Fix a bug where this sometimes shows 0%
-		tcout << p.processName << "-" << p.pid << ": cpu: " << std::ceil(cpu * 100.0) / 100.0 << "\n";
-	}
-}
-
-// Without d3dkmthk.h, this function isn't useful
-/*int sys_gpu() {
-	D3DKMT_QUERYSTATISTICS queryStatistics;
-	CONFIGRET cr = CR_SUCCESS;
-	PWSTR DeviceInterfaceList = NULL;
-    ULONG DeviceInterfaceListLength = 0;
-
-	cr = CM_Get_Device_Interface_List_Size(&DeviceInterfaceListLength,
-		(LPGUID)&GUID_DISPLAY_DEVICE_ARRIVAL,
-        NULL,
-        CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
-
-	if (cr != CR_SUCCESS) {
-		return 1;
-	}
-
-	if (DeviceInterfaceList != NULL) {
-		HeapFree(GetProcessHeap(), 0, DeviceInterfaceList);
-	}
-
-	DeviceInterfaceList = (PWSTR)HeapAlloc(GetProcessHeap(),
-		HEAP_ZERO_MEMORY,
-		DeviceInterfaceListLength * sizeof(WCHAR));
-
-	if (DeviceInterfaceList == NULL) {
-		//cr = CR_OUT_OF_MEMORY;
-		return 1;
-	}
-
-	cr = CM_Get_Device_Interface_List((LPGUID)&GUID_DISPLAY_DEVICE_ARRIVAL,
-		NULL,
-		DeviceInterfaceList,
-		DeviceInterfaceListLength,
-		CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
-
-	if (cr == CR_BUFFER_SMALL) {
-		return 1;
-	}
-
-	std::cout << DeviceInterfaceList;
-
-	return 0;
-}*/
 
 struct sysCPUTimes {
 	double idleTime;
@@ -831,22 +676,6 @@ void sys_cpu(json& j) {
 	j["system"]["cpu"]["percentage"] = cpu;
 }
 
-BOOL IsElevated( ) {
-    BOOL fRet = FALSE;
-    HANDLE hToken = NULL;
-    if( OpenProcessToken( GetCurrentProcess( ),TOKEN_QUERY,&hToken ) ) {
-        TOKEN_ELEVATION Elevation;
-        DWORD cbSize = sizeof( TOKEN_ELEVATION );
-        if( GetTokenInformation( hToken, TokenElevation, &Elevation, sizeof( Elevation ), &cbSize ) ) {
-            fRet = Elevation.TokenIsElevated;
-        }
-    }
-    if( hToken ) {
-        CloseHandle( hToken );
-    }
-    return fRet;
-}
-
 void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 	v8::Isolate* isolate = args.GetIsolate();
 
@@ -869,7 +698,8 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 				{"write", 0}
 			}},
 			{"cpu", {
-				{"percentage", 0}
+				{"percentage", 0},
+				{"cores", 0}
 			}}
 		}},
 		// _processes is used internally, programs is returned
@@ -878,6 +708,8 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 		{"_processes", {}},
 		{"apiCompleteTime", 0}
 	};
+
+	j["system"]["cpu"]["cores"] = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 
 	bool cpuInit = sys_cpu_init();
 
@@ -915,49 +747,5 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 void Init(v8::Local<v8::Object> exports) {
 	NODE_SET_METHOD(exports, "getPerfData", FramedGetPerfData);
 }
-
-
-
-/*int main( void ) {
-	if (IsElevated()) {
-		std::cout << "Due to a bug, Framed C++ API must be run without administrative privileges";
-		return 1;
-	}
-
-	sys_mem();
-	psutil_net_io_counters();
-	sys_disk();
-
-	/*if (sys_cpu_init()) {
-		Sleep(100);
-		sys_cpu();
-	}*/
-
-	// Task manager updates CPU usage once per second. This program is designed
-	// to finish in less time than that. Due to this, task manager shows 0% CPU usage
-	// for Framed C++ API, when this is not the case. The system CPU usage graphs
-	// clearly show an increase in CPU usage when this program runs.
-	// In other words, je suis un idiot.
-	/*WTS_PROCESS_INFO* processes = NULL;
-	DWORD count = 0;
-
-	if (WTSEnumerateProcesses(WTS_CURRENT_SERVER_HANDLE, NULL, 1, &processes, &count)) {
-		for (DWORD i = 0; i < count; i++) {
-			proc_memory_uss(processes[i].ProcessId);
-			proc_io(processes[i].ProcessId);
-			storeInitialCPUTimes(processes[i].ProcessId);
-		}
-
-		Sleep(100);
-		getAwaitedCPUTimes();
-	}
-
-	if (processes) {
-		WTSFreeMemory(processes);
-		processes = NULL;
-	}*/
-
-   /*return 0;
-}*/
 
 NODE_MODULE(NODE_GYP_MODULE_NAME, Init)
