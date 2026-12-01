@@ -161,7 +161,6 @@ function getServersIn(_servers, continent) {
 		'South America': 'SA',
 		Australia: 'OC',
 		'US East': 'NA',
-		NA: 'NA',
 		'US Central': 'NA',
 		'US West': 'NA'
 	};
@@ -169,13 +168,12 @@ function getServersIn(_servers, continent) {
 	var _returnArr = [];
 
 	_servers.forEach(function(s) {
-		var _location = s.name.split(':')[0];
-		var _convertedLocation = _twitchLocations[_location];
+		var _convertedLocation = Object.entries(_twitchLocations).find(([k]) => s.name.includes(k));
 
 		// Ensures that this won't break by Twitch expanding into new locations
 		// PS: Twitch, consider adding South African servers
 		if (_convertedLocation) {
-			if (_convertedLocation === continent) {
+			if (_convertedLocation[1] === continent) {
 				_returnArr.push(s);
 			}
 		}

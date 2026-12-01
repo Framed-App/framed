@@ -78,11 +78,15 @@ const store = new Store({
 			type: 'number',
 			minimum: 1000,
 			maximum: 65535,
-			default: 59650
+			default: 4455
 		},
 		streamingSoftware: {
 			type: 'string',
 			default: 'obs'
+		},
+		obsPortMigrated: {
+			type: 'boolean',
+			default: false
 		},
 		ip: {
 			type: 'string',
@@ -143,6 +147,16 @@ function resetMobileAppPassword() {
 
 if (!store.get('installationId')) {
 	store.set('installationId', `${hexToBase64(uuid.v4())}`);
+}
+
+// OBS WebSocket v5 uses port 4455 instead of the v4 default of 4444.
+// Only migrate once so a user's later choice of port is not overridden.
+if (!store.get('obsPortMigrated')) {
+	if (store.get('streamingSoftware') === 'obs' && store.get('port') === 4444) {
+		store.set('port', 4455);
+	}
+
+	store.set('obsPortMigrated', true);
 }
 
 function getInstallId() {
@@ -478,7 +492,7 @@ function start() {
 		});
 
 		_settingsModal.webContents.on('will-navigate', (e, url) => {
-			var _allowedDomains = ['github.com', 'play.google.com'];
+			var _allowedDomains = ['github.com', 'play.google.com', 'obsproject.com'];
 			var _url = new URL(url);
 
 			e.preventDefault();

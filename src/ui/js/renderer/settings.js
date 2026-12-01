@@ -84,8 +84,8 @@ function updateSettingDisplay(s, i = false) {
 			document.getElementById('obsSettings').style.display = 'unset';
 
 			if (!i) {
-				document.getElementById('portInputSL').value = '4444';
-				document.getElementById('portInputOBS').value = '4444';
+				document.getElementById('portInputSL').value = '4455';
+				document.getElementById('portInputOBS').value = '4455';
 			}
 			break;
 	}

@@ -21,7 +21,7 @@ var config = {
 	streamingSoftware: 'obs',
 	token: '',
 	ip: '127.0.0.1',
-	port: 59650
+	port: 4455
 };
 
 const app = require('./app.js');

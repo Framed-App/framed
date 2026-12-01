@@ -1,7 +1,11 @@
 const SoftwareSupport = require('./SoftwareSupport.js');
-const OBSWebSocket = require('obs-websocket-js');
+const { OBSWebSocket } = require('obs-websocket-js');
 
 const GET_PERFORMANCE_INTERVAL = 4 * 1000;
+
+function errorMessage(e) {
+	return e && e.message ? e.message : String(e);
+}
 
 class OBSSupport extends SoftwareSupport {
 	constructor(_config, _eventEmitter, _log) {
@@ -11,9 +15,9 @@ class OBSSupport extends SoftwareSupport {
 		this._authenticated = false;
 		this._isLive = false;
 		this._interval = null;
+		this._polling = false;
 		this._ignoreNextDroppedFrames = false;
 
-		this._streamStatus = {};
 		this._droppedFramesLatest = 0;
 		this._scenes = [];
 	}
@@ -26,23 +30,64 @@ class OBSSupport extends SoftwareSupport {
 		this.log.info('Stream started');
 		this._extEventEmitter.emit('resetStreamDiagnosticsData');
 
+		this._isLive = true;
+		this._droppedFramesLatest = 0;
+		this._ignoreNextDroppedFrames = ignore;
+
 		if (ignore) {
 			this.log.info('Dropped frames detected while isLive is false. Assuming app was opened after streamer went live.');
-			this._ignoreNextDroppedFrames = true;
-			this._getPerformance();
 		}
+	}
 
-		// While StreamStatus provides this data every 2 seconds,
-		// I'd rather only use it every 15 seconds to keep the different
-		// SoftwareSupport classes as similar as possible.
+	_handleStreamStopped() {
+		this.log.info('Stream stopped');
+		this._isLive = false;
+		this._droppedFramesLatest = 0;
+		this._ignoreNextDroppedFrames = false;
+	}
+
+	// obs-websocket v5 does not emit stream status updates, so poll
+	// GetStreamStatus on the same interval used by the other
+	// SoftwareSupport classes. Polling runs while connected, not just
+	// while live, so a missed StreamStateChanged event cannot leave
+	// Framed stuck in a not-live state.
+	_startPolling() {
+		if (this._interval) return;
+
 		this._interval = setInterval(() => {
-			this._getPerformance();
+			this._pollStreamStatus();
 		}, GET_PERFORMANCE_INTERVAL);
 	}
 
-	_getPerformance() {
-		var _nowDroppedFrames = this._streamStatus['num-dropped-frames'];
+	async _pollStreamStatus() {
+		if (!this.obs || !this._authenticated || this._polling) return;
 
+		this._polling = true;
+
+		try {
+			var status = await this.obs.call('GetStreamStatus');
+
+			if (!status.outputActive) {
+				if (this._isLive) {
+					this._handleStreamStopped();
+				}
+
+				return;
+			}
+
+			if (!this._isLive) {
+				this._streamWentLive(status.outputSkippedFrames !== 0);
+			}
+
+			this._processPerformance(status.outputSkippedFrames);
+		} catch (e) {
+			this.log.error(`Failed to get OBS stream status: ${errorMessage(e)}`);
+		} finally {
+			this._polling = false;
+		}
+	}
+
+	_processPerformance(_nowDroppedFrames) {
 		var timestamp = Date.now();
 		this._extEventEmitter.emit('frame', {
 			x: timestamp,
@@ -67,10 +112,10 @@ class OBSSupport extends SoftwareSupport {
 	}
 
 	_getScenes(cb) {
-		this.obs.send('GetSceneList').then((scenes) => {
+		this.obs.call('GetSceneList').then((scenes) => {
 			cb(null, {
-				currentScene: scenes['current-scene'],
-				scenes: scenes.scenes.map((s) => s.name)
+				currentScene: scenes.currentProgramSceneName,
+				scenes: scenes.scenes.map((s) => s.sceneName)
 			});
 		}).catch((e) => {
 			cb(e, null);
@@ -81,71 +126,54 @@ class OBSSupport extends SoftwareSupport {
 		if (this._authenticated) return this.log.warn('OBS connection already established');
 
 		this.obs = new OBSWebSocket();
-		this.obs.connect({
-			address: `${this.config.ip}:${this.config.port}`,
-			password: this.config.token
+
+		this.obs.on('ConnectionClosed', () => {
+			this.log.info('OBS connection closed');
+			this._extEventEmitter.emit('connectedState', false);
+			this._authenticated = false;
+			this._isLive = false;
+			this._polling = false;
+			this._droppedFramesLatest = 0;
+			this._ignoreNextDroppedFrames = false;
+
+			if (this._interval) {
+				clearInterval(this._interval);
+				this._interval = null;
+			}
+		});
+
+		this.obs.on('ConnectionError', (err) => {
+			this.log.error('OBS socket error:', err);
+		});
+
+		this.obs.on('StreamStateChanged', (data) => {
+			if (data.outputActive && !this._isLive) {
+				this._pollStreamStatus();
+			} else if (!data.outputActive && this._isLive) {
+				this._handleStreamStopped();
+			}
+		});
+
+		this.obs.connect(`ws://${this.config.ip}:${this.config.port}`, this.config.token || undefined, {
+			rpcVersion: 1
 		}).then(() => {
 			this.log.info('Connected to OBS');
 			this._authenticated = true;
 			this._extEventEmitter.emit('connectedState', true);
 
-			this.obs.on('ConnectionClosed', () => {
-				this.log.info('OBS connection closed');
-				this._extEventEmitter.emit('connectedState', false);
-				this._authenticated = false;
-				this._isLive = false;
-				this._droppedFramesLatest = 0;
-				this._ignoreNextDroppedFrames = false;
+			this._startPolling();
 
-				if (this._interval) {
-					clearInterval(this._interval);
-				}
-			});
-
-			this.obs.on('StreamStatus', (data) => {
-				this._streamStatus = data;
-
-				if (!this._isLive && data['num-dropped-frames'] !== 0) {
-					this._streamWentLive(true);
-				} else if (!this._isLive) {
-					this._streamWentLive();
-				}
-
-				this._isLive = true;
-			});
-
-			this.obs.on('StreamStopped', () => {
-				this.log.info('Stream stopped');
-				this._isLive = false;
-				this._droppedFramesLatest = 0;
-				this._ignoreNextDroppedFrames = false;
-
-				if (this._interval) {
-					clearInterval(this._interval);
-				}
-			});
-
-			// Just some testing code, please ignore
-			/*this.getSceneList((err, data) => {
-				if (err) {
-					return console.error(err);
-				}
-
-				var _scenes = data.scenes.filter((_s) => _s !== data.currentScene)
-					.filter((_s) => !_s.startsWith('Util:'));
-				console.log(_scenes);
-
-				var _sc = _scenes[Math.floor(Math.random() * _scenes.length)];
-				console.log(_sc);
-				this.switchToScene(_sc);
-			});*/
+			// Detect whether the stream was already live before Framed connected.
+			this._pollStreamStatus();
 		}).catch((err) => {
-			this.log.error(`Failed to connect to OBS: ${err.error}`);
-			this._extEventEmitter.emit('error', `Failed to connect to OBS: ${err.error}`);
-		});
+			var message = errorMessage(err);
+			this.log.error(`Failed to connect to OBS: ${message}`);
+			this._extEventEmitter.emit('error', `Failed to connect to OBS: ${message}`);
 
-		this.obs.on('error', err => {
-			this.log.error('OBS socket error:', err);
+			if (this.obs) {
+				this.obs.removeAllListeners();
+				this.obs = null;
+			}
 		});
 	}
 
@@ -157,12 +185,15 @@ class OBSSupport extends SoftwareSupport {
 		this.obs.disconnect();
 		this.obs = null;
 		this._authenticated = false;
+		this._isLive = false;
+		this._polling = false;
 		this._extEventEmitter.emit('connectedState', false);
 		this._droppedFramesLatest = 0;
 		this._ignoreNextDroppedFrames = false;
 
 		if (this._interval) {
 			clearInterval(this._interval);
+			this._interval = null;
 		}
 	}
 
@@ -180,8 +211,10 @@ class OBSSupport extends SoftwareSupport {
 	switchToScene(scene) {
 		if (!this._scenes.includes(scene)) return;
 
-		this.obs.send('SetCurrentScene', {
-			'scene-name': scene
+		this.obs.call('SetCurrentProgramScene', {
+			sceneName: scene
+		}).catch((e) => {
+			this.log.error(`Failed to switch OBS scene: ${errorMessage(e)}`);
 		});
 	}
 }
