@@ -442,7 +442,7 @@ tstring getProcessName(int pid) {
 	return szProcessName;
 }
 
-void collectProcessMemory(json& j) {
+void collectProcessData(json& j) {
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) {
 		return;
@@ -459,9 +459,24 @@ void collectProcessMemory(json& j) {
 			}
 
 			SIZE_T privateWorkingSet = 0;
-			if (getPrivateWorkingSet(hProcess, &privateWorkingSet)) {
-				j["_processes"][std::string(entry.szExeFile) + "-" +
-					std::to_string(entry.th32ProcessID)]["mem"] = privateWorkingSet;
+			bool hasMem = getPrivateWorkingSet(hProcess, &privateWorkingSet);
+
+			IO_COUNTERS ioCounters;
+			memset(&ioCounters, 0, sizeof(ioCounters));
+			bool hasIo = GetProcessIoCounters(hProcess, &ioCounters) != 0;
+
+			if (hasMem || hasIo) {
+				json& proc = j["_processes"][std::string(entry.szExeFile) + "-" +
+					std::to_string(entry.th32ProcessID)];
+
+				if (hasMem) {
+					proc["mem"] = privateWorkingSet;
+				}
+
+				if (hasIo) {
+					proc["ioRead"] = ioCounters.ReadTransferCount;
+					proc["ioWrite"] = ioCounters.WriteTransferCount;
+				}
 			}
 
 			CloseHandle(hProcess);
@@ -469,22 +484,6 @@ void collectProcessMemory(json& j) {
 	}
 
 	CloseHandle(snapshot);
-}
-
-void proc_io(DWORD pid, std::string& out) {
-	HANDLE hProcess;
-	IO_COUNTERS ioCounters;
-
-	hProcess = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, pid );
-    if (hProcess == NULL)
-        return;
-
-	if (GetProcessIoCounters(hProcess, &ioCounters)) {
-		out = out + getProcessName(pid) + "-" + std::to_string(pid) + ": ioRead: " + std::to_string(ioCounters.ReadTransferCount) + "\n";
-		out = out + getProcessName(pid) + "-" + std::to_string(pid) + ": ioWrite: " + std::to_string(ioCounters.WriteTransferCount) + "\n";
-	}
-
-	CloseHandle(hProcess);
 }
 
 void sys_mem(json& j) {
@@ -905,7 +904,7 @@ void FramedGetPerfData(const v8::FunctionCallbackInfo<v8::Value>& args) {
 		j["system"]["cpu"]["percentage"] = 0;
 	}
 
-	collectProcessMemory(j);
+	collectProcessData(j);
 
 	v8::Local<v8::Value> output = v8::JSON::Parse(isolate->GetCurrentContext(),
 		v8::String::NewFromUtf8(isolate, j.dump().c_str()).ToLocalChecked())

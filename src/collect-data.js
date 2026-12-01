@@ -172,20 +172,63 @@ function run() {
 		cmdOutput.system.disk.write = (cmdOutput.system.disk.write - prevCounters.system.disk.write) / (missedRunsSinceLastSuccess + 1);
 		prevCounters.system.disk.write += cmdOutput.system.disk.write;
 
-		// Aggregate per-process values into per-program values by summing
+		// Convert cumulative per-process IO counters into per-interval deltas,
+		// then aggregate per-process values into per-program values by summing
 		// all processes that share the same executable name.
+		const ioDivisor = missedRunsSinceLastSuccess + 1;
+		const seenProcesses = {};
+
 		for (const [key, proc] of Object.entries(cmdOutput._processes || {})) {
 			const match = /^(.+)-(\d+)$/.exec(key);
 			if (!match) continue;
 			const processName = match[1];
 
+			seenProcesses[key] = true;
+
+			const rawRead = typeof proc.ioRead === 'number' ? proc.ioRead : null;
+			const rawWrite = typeof proc.ioWrite === 'number' ? proc.ioWrite : null;
+
+			if (rawRead !== null && rawWrite !== null) {
+				const prev = prevCounters.processes[key];
+
+				if (prev && typeof prev.ioRead === 'number') {
+					proc.ioRead = Math.max(0, (rawRead - prev.ioRead) / ioDivisor);
+					proc.ioWrite = Math.max(0, (rawWrite - prev.ioWrite) / ioDivisor);
+				} else {
+					// No baseline yet; don't report lifetime counters as a spike.
+					proc.ioRead = 0;
+					proc.ioWrite = 0;
+				}
+
+				prevCounters.processes[key] = {
+					ioRead: rawRead,
+					ioWrite: rawWrite
+				};
+			} else {
+				// Keep the last good baseline so recovery doesn't spike.
+				proc.ioRead = 0;
+				proc.ioWrite = 0;
+			}
+
 			if (!Object.prototype.hasOwnProperty.call(cmdOutput.programs, processName)) {
 				cmdOutput.programs[processName] = {
-					mem: 0
+					mem: 0,
+					ioRead: 0,
+					ioWrite: 0
 				};
 			}
 
-			cmdOutput.programs[processName].mem += proc.mem;
+			const program = cmdOutput.programs[processName];
+			program.mem += typeof proc.mem === 'number' ? proc.mem : 0;
+			program.ioRead += proc.ioRead;
+			program.ioWrite += proc.ioWrite;
+		}
+
+		// Clean up baselines for processes that have closed.
+		for (const oldProcess in prevCounters.processes) {
+			if (!seenProcesses[oldProcess]) {
+				delete prevCounters.processes[oldProcess];
+			}
 		}
 
 		delete cmdOutput._processes;
