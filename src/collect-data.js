@@ -9,6 +9,7 @@ collectNativeDataProcess.on('error', (err) => {
 
 var prevFinished = true;
 var missedRunsSinceLastSuccess = 0;
+var prevProcessSampleTime = null;
 
 var _timer = null;
 var _eventEmitter = null;
@@ -172,62 +173,89 @@ function run() {
 		cmdOutput.system.disk.write = (cmdOutput.system.disk.write - prevCounters.system.disk.write) / (missedRunsSinceLastSuccess + 1);
 		prevCounters.system.disk.write += cmdOutput.system.disk.write;
 
-		// Keeping the process code here for future reference
+		// Convert cumulative per-process IO and CPU counters into per-interval
+		// values, then aggregate per-process values into per-program values by
+		// summing all processes that share the same executable name.
+		const ioDivisor = missedRunsSinceLastSuccess + 1;
+		const cpuCores = cmdOutput.system.cpu.cores || 1;
+		const now = Date.now();
+		const elapsed = prevProcessSampleTime === null ? 0 : now - prevProcessSampleTime;
+		const seenProcesses = {};
 
-		/*if (!Object.prototype.hasOwnProperty.call(prevCounters.processes, line.name)) {
-			prevCounters.processes[line.name] = {
-				ioRead: 0,
-				ioWrite: 0
-			};
-		}
+		for (const [key, proc] of Object.entries(cmdOutput._processes || {})) {
+			const match = /^(.+)-(\d+)$/.exec(key);
+			if (!match) continue;
+			const processName = match[1];
 
-		if (!Object.prototype.hasOwnProperty.call(jsonOutput._processes, line.name)) {
-			jsonOutput._processes[line.name] = {
-				mem: 0,
-				ioRead: 0,
-				ioWrite: 0
-			};
-		}
+			seenProcesses[key] = true;
 
-		switch (line.key) {
-			case 'mem':
-				jsonOutput._processes[line.name].mem = line.value;
-				break;
-			case 'ioRead':
-				// If previous run(s) missed, divide by missed runs + 1 to get average
-				jsonOutput._processes[line.name].ioRead = (line.value - prevCounters.processes[line.name].ioRead) / (missedRunsSinceLastSuccess + 1);
-				prevCounters.processes[line.name].ioRead = line.value;
-				break;
-			case 'ioWrite':
-				// If previous run(s) missed, divide by missed runs + 1 to get average
-				jsonOutput._processes[line.name].ioWrite = (line.value - prevCounters.processes[line.name].ioWrite) / (missedRunsSinceLastSuccess + 1);
-				prevCounters.processes[line.name].ioWrite = line.value;
-				break;
-		}
+			const prev = prevCounters.processes[key] || {};
 
-		for (var process in jsonOutput._processes) {
-			var regex = /^(.+)-[0-9]+$/g;
-			if (!process.match(regex)) continue;
-			var processName = regex.exec(process)[1];
-			if (!Object.prototype.hasOwnProperty.call(jsonOutput.programs, processName)) {
-				jsonOutput.programs[processName] = {
+			const rawRead = typeof proc.ioRead === 'number' ? proc.ioRead : null;
+			const rawWrite = typeof proc.ioWrite === 'number' ? proc.ioWrite : null;
+
+			if (rawRead !== null && rawWrite !== null) {
+				if (typeof prev.ioRead === 'number') {
+					proc.ioRead = Math.max(0, (rawRead - prev.ioRead) / ioDivisor);
+					proc.ioWrite = Math.max(0, (rawWrite - prev.ioWrite) / ioDivisor);
+				} else {
+					// No baseline yet; don't report lifetime counters as a spike.
+					proc.ioRead = 0;
+					proc.ioWrite = 0;
+				}
+
+				prev.ioRead = rawRead;
+				prev.ioWrite = rawWrite;
+			} else {
+				// Keep the last good baseline so recovery doesn't spike.
+				proc.ioRead = 0;
+				proc.ioWrite = 0;
+			}
+
+			const rawCpu = typeof proc.cpuTime === 'number' ? proc.cpuTime : null;
+
+			if (rawCpu !== null) {
+				if (typeof prev.cpuTime === 'number' && elapsed > 0) {
+					proc.cpu = Math.max(0, (rawCpu - prev.cpuTime) / elapsed * 100 / cpuCores);
+				} else {
+					// No baseline yet; don't report lifetime CPU as a spike.
+					proc.cpu = 0;
+				}
+
+				prev.cpuTime = rawCpu;
+			} else {
+				// Keep the last good baseline so recovery doesn't spike.
+				proc.cpu = 0;
+			}
+
+			proc.cpu = Math.round(proc.cpu * 100) / 100;
+
+			prevCounters.processes[key] = prev;
+
+			if (!Object.prototype.hasOwnProperty.call(cmdOutput.programs, processName)) {
+				cmdOutput.programs[processName] = {
 					mem: 0,
 					ioRead: 0,
-					ioWrite: 0
+					ioWrite: 0,
+					cpu: 0
 				};
 			}
 
-			jsonOutput.programs[processName].mem += jsonOutput._processes[process].mem;
-			jsonOutput.programs[processName].ioRead += jsonOutput._processes[process].ioRead;
-			jsonOutput.programs[processName].ioWrite += jsonOutput._processes[process].ioWrite;
+			const program = cmdOutput.programs[processName];
+			program.mem += typeof proc.mem === 'number' ? proc.mem : 0;
+			program.ioRead += proc.ioRead;
+			program.ioWrite += proc.ioWrite;
+			program.cpu += proc.cpu;
 		}
 
-		// Clean up old processes that have been closed
-		for (var oldProcesses in prevCounters.processes) {
-			if (!Object.prototype.hasOwnProperty.call(jsonOutput._processes, oldProcesses)) {
-				delete prevCounters.processes[oldProcesses];
+		prevProcessSampleTime = now;
+
+		// Clean up baselines for processes that have closed.
+		for (const oldProcess in prevCounters.processes) {
+			if (!seenProcesses[oldProcess]) {
+				delete prevCounters.processes[oldProcess];
 			}
-		}*/
+		}
 
 		delete cmdOutput._processes;
 
